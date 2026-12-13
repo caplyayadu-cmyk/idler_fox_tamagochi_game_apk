@@ -1,6 +1,6 @@
 param(
-    [Parameter(Mandatory)][ValidatePattern('^v[0-9]+\.[0-9]+\.[0-9]+$')][string]$Tag,
-    [Parameter(Mandatory)][string]$GodotExe,
+    [ValidatePattern('^v[0-9]+\.[0-9]+\.[0-9]+$')][string]$Tag,
+    [string]$GodotExe,
     [string]$ReleaseKeystore = (Join-Path $env:USERPROFILE '.android/idlerfox-release.keystore'),
     [string]$KeyAlias = 'androiddebugkey',
     [string]$KeyPassword = $(if ($env:GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD) { $env:GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD } else { 'android' }),
@@ -14,6 +14,19 @@ $config = Get-Content (Join-Path $project 'project.godot') -Raw
 $code = [int][regex]::Match($preset, '(?m)^version/code=(\d+)\s*$').Groups[1].Value
 $name = [regex]::Match($preset, '(?m)^version/name="([^"]+)"\s*$').Groups[1].Value
 $package = 'com.idlerfox.game'
+if (!$Tag) { $Tag = "v$name" }
+if ($Tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Invalid version/name in Android preset.' }
+if (!$GodotExe) {
+    $GodotExe = @(
+        "$env:USERPROFILE\AppData\Local\Programs\Godot\Godot_v4.7.2-stable_win64_console.exe"
+        "$env:LOCALAPPDATA\Programs\Godot\Godot_v4.7.2-stable_win64_console.exe"
+        "$project\output\temp\godot-4.7.2\Godot_v4.7.2-stable_win64_console.exe"
+    ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+}
+if (!$GodotExe) { throw 'Godot 4.7.2 console missing. Supply -GodotExe with the full executable path.' }
+$sdk = @($env:ANDROID_HOME, $env:ANDROID_SDK_ROOT, "$env:USERPROFILE\AppData\Local\Android\Sdk", "$env:LOCALAPPDATA\Android\Sdk") |
+    Where-Object { $_ -and (Test-Path -LiteralPath (Join-Path $_ 'build-tools')) } | Select-Object -First 1
+if (!$sdk) { throw 'Android SDK build-tools unavailable. Check ANDROID_HOME and sandbox access to the real user profile.' }
 if ($code -lt 1 -or $Tag -cne "v$name" -or $config -notmatch "(?m)^config/version_code=$code\s*$") { throw 'Project, Android preset and tag versions must agree.' }
 & (Join-Path $project 'tools/run_game_checks.ps1') -GodotExe $GodotExe -Tests @('label_fit_check', 'settings_check', 'offline_cover_check')
 & (Join-Path $project 'tools/check_wardrobe.ps1') -GodotExe $GodotExe
@@ -24,7 +37,6 @@ if ($ReleaseKeystore.StartsWith($project + [IO.Path]::DirectorySeparatorChar, [S
 $changelog = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'CHANGELOG.md'), [Text.Encoding]::UTF8)
 $notes = [regex]::Match($changelog, "(?ms)^## $([regex]::Escape($Tag))\s*(.*?)(?=^## |\z)").Groups[1].Value.Trim()
 if (!$notes -or $notes.Length -gt 8000) { throw 'Add release notes (1–8000 characters) to CHANGELOG.md.' }
-$sdk = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } elseif ($env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT } else { Join-Path $env:LOCALAPPDATA 'Android/Sdk' }
 $buildTools = Get-ChildItem (Join-Path $sdk 'build-tools') -Directory | Sort-Object Name -Descending | Select-Object -First 1
 $aapt = Join-Path $buildTools.FullName 'aapt.exe'
 $signer = Join-Path $buildTools.FullName 'apksigner.bat'
@@ -47,6 +59,7 @@ $null = New-Item -ItemType Directory -Path $stage
 $apk = Join-Path $stage 'idlerfox.apk'
 $json = Join-Path $stage 'latest.json'
 $keys = @{
+    ANDROID_HOME = $sdk
     GODOT_ANDROID_KEYSTORE_RELEASE_PATH = $ReleaseKeystore
     GODOT_ANDROID_KEYSTORE_RELEASE_USER = $KeyAlias
     GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD = $KeyPassword
@@ -127,20 +140,13 @@ $info = [ordered]@{version_name=$name; version_code=$code; package_name=$package
 if ((Get-Item -LiteralPath $json).Length -gt 64KB) { throw 'Manifest size outside updater limits.' }
 foreach ($file in @($apk, $json)) {
     $destination = Join-Path $PSScriptRoot (Split-Path -Leaf $file)
-    if (Test-Path -LiteralPath $destination) { Remove-Item -LiteralPath $destination -Force }
-    [IO.File]::Move($file, $destination)
+    [IO.File]::Move($file, $destination, $true)
 }
 Remove-Item -LiteralPath $stdout, $stderr
 Remove-Item -LiteralPath $stage
 Write-Host "Built $Tag ($code), $size bytes, SHA-256 $hash"
 if ($UploadDraft) {
-    $draft = gh release view $Tag --repo $repo --json isDraft 2>$null
-    if ($LASTEXITCODE -eq 0) {
-        if (!($draft | ConvertFrom-Json).isDraft) { throw 'Published assets cannot be replaced.' }
-    } else {
-        gh release create $Tag --repo $repo --draft --title "Idler Fox $name" --notes $notes
-        if ($LASTEXITCODE -ne 0) { throw 'Could not create release draft.' }
-    }
-    gh release upload $Tag (Join-Path $PSScriptRoot 'idlerfox.apk') (Join-Path $PSScriptRoot 'latest.json') --repo $repo --clobber
-    if ($LASTEXITCODE -ne 0) { throw 'Could not upload draft files.' }
+    & (Join-Path $PSScriptRoot 'publish_release.ps1') -Tag $Tag -UploadDraft
+} else {
+    Write-Host "After checking the in-place Android update, run publish_release.ps1 -Tag $Tag -UploadDraft (no rebuild)."
 }
