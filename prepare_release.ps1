@@ -15,12 +15,13 @@ $code = [int][regex]::Match($preset, '(?m)^version/code=(\d+)\s*$').Groups[1].Va
 $name = [regex]::Match($preset, '(?m)^version/name="([^"]+)"\s*$').Groups[1].Value
 $package = 'com.idlerfox.game'
 if ($code -lt 1 -or $Tag -cne "v$name" -or $config -notmatch "(?m)^config/version_code=$code\s*$") { throw 'Project, Android preset and tag versions must agree.' }
+& (Join-Path $project 'tools/run_game_checks.ps1') -GodotExe $GodotExe -Tests @('label_fit_check', 'settings_check', 'offline_cover_check')
 & (Join-Path $project 'tools/check_wardrobe.ps1') -GodotExe $GodotExe
 $ReleaseKeystore = (Resolve-Path -LiteralPath $ReleaseKeystore).Path
 if ($ReleaseKeystore.StartsWith($project + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
     throw 'Keep the signing key outside the project and release repository.'
 }
-$changelog = Get-Content (Join-Path $PSScriptRoot 'CHANGELOG.md') -Raw
+$changelog = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'CHANGELOG.md'), [Text.Encoding]::UTF8)
 $notes = [regex]::Match($changelog, "(?ms)^## $([regex]::Escape($Tag))\s*(.*?)(?=^## |\z)").Groups[1].Value.Trim()
 if (!$notes -or $notes.Length -gt 8000) { throw 'Add release notes (1–8000 characters) to CHANGELOG.md.' }
 $sdk = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } elseif ($env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT } else { Join-Path $env:LOCALAPPDATA 'Android/Sdk' }
@@ -122,12 +123,12 @@ $size = (Get-Item -LiteralPath $apk).Length
 if ($size -lt 1 -or $size -gt 512MB) { throw 'APK size outside updater limits.' }
 $hash = (Get-FileHash -LiteralPath $apk -Algorithm SHA256).Hash.ToLowerInvariant()
 $info = [ordered]@{version_name=$name; version_code=$code; package_name=$package; apk_url="https://github.com/$repo/releases/download/$Tag/idlerfox.apk"; size=$size; sha256=$hash; changelog=$notes}
-[IO.File]::WriteAllText($json, ($info | ConvertTo-Json -Depth 4))
+[IO.File]::WriteAllText($json, ($info | ConvertTo-Json -Depth 4), [Text.UTF8Encoding]::new($false))
 if ((Get-Item -LiteralPath $json).Length -gt 64KB) { throw 'Manifest size outside updater limits.' }
 foreach ($file in @($apk, $json)) {
     $destination = Join-Path $PSScriptRoot (Split-Path -Leaf $file)
-    if (Test-Path -LiteralPath $destination) { [IO.File]::Move($file, $destination, $true) }
-    else { [IO.File]::Move($file, $destination) }
+    if (Test-Path -LiteralPath $destination) { Remove-Item -LiteralPath $destination -Force }
+    [IO.File]::Move($file, $destination)
 }
 Remove-Item -LiteralPath $stdout, $stderr
 Remove-Item -LiteralPath $stage
